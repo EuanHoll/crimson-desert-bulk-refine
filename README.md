@@ -1,0 +1,50 @@
+# Crimson Desert Bulk Refine
+
+Add a **Bulk Refine** action to the blacksmith's **Refinement** menu in Crimson Desert on Steam for Windows. Ship it as a native `.asi` plugin for [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader).
+
+- Read every equipment copy in the character's inventory and group exact duplicates.
+- Merge same-level copies through the game's standard **Same Equipment** recipe as far as they go. Copies created during the batch are merged again in the same batch, for example two +0 copies and a +1 copy become one +2.
+- Never use equipped, locked, or customized copies. Skip any copy whose identity or protection status is unclear.
+- Show every copy that goes in and every refined item that comes out before the player confirms.
+- Apply each merge through the game's own item-exchange request, the one its refinement scene sends, so there is no per-item prompt or animation. Verify each result before continuing. Stop when the recipe is blocked, the smithy offers a different copy, or the result differs from the preview.
+
+## Using it
+
+1. Open **Refinement** at the smithy. Click **Bulk Refine** at the bottom left, press **F8**, or click both sticks together (**L3 + R3** on PlayStation, **LS + RS** on Xbox) on any tab. The plugin reads DualSense and DualShock 4 directly and also accepts XInput.
+2. The preview lists each refined item on the right. The copies it consumes are bracketed on the left. Press **Cross / A**, **Enter**, or click **Refine all** to approve. Press **Circle / B** or **Esc**, or click **Cancel**, to dismiss the preview. Scroll with the D-pad, arrow keys, or mouse wheel.
+3. One approval runs every refinement back to back, with no prompts or animations. Each takes about a tenth of a second. A panel at the bottom left shows how many are done. Hold **Circle / B** or **Esc**, or click the panel, to stop after the current refinement.
+4. If nothing can be refined, a short notice appears and play continues.
+
+The button, preview, progress panel, and notices are borderless windows owned by the game and drawn to match its menus. They scale with the game's resolution.
+
+## How it decides
+
+The smithy pairs a target with the first other matching copy in bag order, so the plan pairs copies in that order. It works from the highest level down. Each new copy carries straight into the next level, where at most one other eligible copy waits. Before the preview opens, the plugin selects the first pair at each level in the live smithy and checks that the game offers the expected donor. A level whose offer differs is left out. A level that holds a protected copy is skipped whenever the game could pick it as the donor.
+
+Before each step, the plugin reselects the target and confirms that the game offers the exact planned donor and Same Equipment recipe. It then sends that one pair as the game's own exchange request and waits for the inventory receipt: the target and donor are gone, one eligible copy one level higher appears, and nothing else in the inventory has changed. The new copy's instance ID is then used for later steps. If no receipt arrives within five seconds, the batch stops. `BulkRefine.log` beside the ASI records each outcome with a timestamp.
+
+### How the request works
+
+When the player confirms a refinement, the smithy stages the exchange (recipe, target item, consumed items) in the character's `ClientSelfContentsMiscActorComponent`. Partway through the scene, the scene calls the game's request builder, which sends `TrocTrItemExchangeByMultiChangeInfoReq` to the game's in-process server. The server applies the exchange and acknowledges each removed and added item. The plugin fills a private copy of that staged exchange with the recipe the smithy shows and the planned target and donor, then calls the same builder. The game's own component is never modified, and the game computes the recipe key, inventory keys, and item keys itself.
+
+## Supported version
+
+Crimson Desert 2.06.01 on Steam for Windows (executable 1.0.0.3850). The plugin checks the executable version and the game code it calls before doing anything. On any other version it stays off and writes the reason to `BulkRefine.log`.
+
+## Building
+
+```powershell
+cmake -S . -B build -A x64
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+`smithy_flow_test --render <folder>` saves the preview, progress, and notice panels as bitmaps.
+
+## Credits
+
+English equipment names come from [Master Looter’s Steam item metadata](https://github.com/shin2344234/master-looter/blob/d8df567414d231ab6e54a8b1ab4f8f1c719f551f/mod/data/MasterLooter.items.tsv) (MIT License, © 2026 Seth). The preview uses the equipment type ID when a name is unavailable.
+
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md): you may read, build, modify, and share this project for any noncommercial purpose, but not sell it or use it to make money. Master Looter's equipment names stay under their MIT License; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
