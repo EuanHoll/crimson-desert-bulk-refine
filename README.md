@@ -2,6 +2,8 @@
 
 Add a **Bulk Refine** action to the blacksmith's **Refinement** menu in Crimson Desert on Steam for Windows. Ship it as a native `.asi` plugin for [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader).
 
+**Download:** [Bulk Refine on Nexus Mods](https://www.nexusmods.com/crimsondesert/mods/4703)
+
 - Read every equipment copy in the character's inventory and group exact duplicates.
 - Merge same-level copies through the game's standard **Same Equipment** recipe as far as they go. Copies created during the batch are merged again in the same batch, for example two +0 copies and a +1 copy become one +2.
 - Never use equipped, locked, or customized copies. Skip any copy whose identity or protection status is unclear.
