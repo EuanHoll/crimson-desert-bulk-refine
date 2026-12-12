@@ -24,6 +24,31 @@ bool Fail(const char* message) {
     return false;
 }
 
+// Map the installed executable as data at its image offsets. Never run its
+// entry point, resolve imports, install hooks or send an exchange.
+bool CheckSmithyCode(const wchar_t* path) {
+    const HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return Fail("Could not open the game executable.");
+    }
+    const HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY | SEC_IMAGE_NO_EXECUTE, 0, 0, nullptr);
+    CloseHandle(file);
+    if (!mapping) {
+        return Fail("Could not create an image mapping.");
+    }
+    const auto image = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(mapping);
+    if (!image) {
+        return Fail("Could not map the game executable.");
+    }
+    game_base = reinterpret_cast<std::uintptr_t>(image);
+    const bool matches = SmithyCodeMatches();
+    game_base = 0;
+    UnmapViewOfFile(image);
+    return matches || Fail("The smithy or exchange code does not match.");
+}
+
 void Render(HWND panel, const wchar_t* name) {
     if (render_folder.empty() || !panel) {
         return;
@@ -80,6 +105,38 @@ bool CheckRecipeAndDialog() {
     }
     Put(dialog, 8, std::uintptr_t{0});
     return NativeDialogOpen(root) ? Fail("A dismissed native dialog was treated as open.") : true;
+}
+
+// Only the bytes checked by ExchangeRequestAvailable, in non-executable
+// memory. The old layout had the same function prefixes as 1.0.0.4014.
+bool CheckExchangeLayout() {
+    std::vector<std::uint8_t> image(0xd92cc0 + 8);
+    const auto base = reinterpret_cast<std::uintptr_t>(image.data());
+    const auto put = [&](std::size_t rva, const auto& value) {
+        std::memcpy(image.data() + rva, &value, sizeof value);
+    };
+    put(0x5bfdf0, std::array<std::uint8_t, 16>{
+        0x40,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x56,0x41,0x57,0x48,0x8d,0xac,0x24,0x30});
+    put(0x5bfac0, std::array<std::uint8_t, 8>{0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x6c});
+    put(0xd92cc0, std::array<std::uint8_t, 8>{0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74});
+    constexpr std::pair<std::size_t, std::uint32_t> fields[]{
+        {0x5bfd05, 0x3a0}, {0x5bfc73, 0x3a8}, {0x5bfb33, 0x3b8}, {0x5bfbb1, 0x3d8},
+        {0x5bfbc6, 0x3e0}, {0x5bff5a, 0x400}, {0x5bff3c, 0x404}, {0x5bfed1, 0x405},
+    };
+    for (const auto& [rva, offset] : fields) {
+        put(rva, offset);
+    }
+    if (!ExchangeRequestAvailable(base)) {
+        return Fail("The supported exchange layout was rejected.");
+    }
+    for (const auto& [rva, offset] : fields) {
+        put(rva, offset - 8);
+        if (ExchangeRequestAvailable(base)) {
+            return Fail("A stale exchange field passed the layout check.");
+        }
+        put(rva, offset);
+    }
+    return true;
 }
 
 // Without the supported game code in this process, no exchange request is sent.
@@ -178,10 +235,13 @@ bool CheckPreviewLifecycle() {
 } // namespace bulk_refine
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--check-smithy") {
+        return bulk_refine::CheckSmithyCode(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (argc == 3 && std::wstring(argv[1]) == L"--render") {
         bulk_refine::render_folder = argv[2];
     }
-    return bulk_refine::CheckRecipeAndDialog() && bulk_refine::CheckExchangeRefusesUnsupportedBuild() &&
-        bulk_refine::CheckPreviewLifecycle()
+    return bulk_refine::CheckRecipeAndDialog() && bulk_refine::CheckExchangeLayout() &&
+        bulk_refine::CheckExchangeRefusesUnsupportedBuild() && bulk_refine::CheckPreviewLifecycle()
         ? EXIT_SUCCESS : EXIT_FAILURE;
 }

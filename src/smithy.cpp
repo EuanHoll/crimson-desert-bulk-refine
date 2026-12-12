@@ -20,14 +20,14 @@
 namespace bulk_refine {
 namespace {
 
-// Steam 1.0.0.3850 (2.06.01). RTTI: pa::uiCommonScript::UIGamePlayControlRootItemEnchant,
+// Steam 1.0.0.4014 (2.07.01). RTTI: pa::uiCommonScript::UIGamePlayControlRootItemEnchant,
 // UIGamePlayControlCommon_ItemList and UIGamePlayControlCommon_TabBar.
-constexpr std::uintptr_t smithy_vtable = 0x5c8dc60;
-constexpr std::uintptr_t inventory_vtable = 0x5c5c820;
-constexpr std::uintptr_t tabs_vtable = 0x5c3ca50;
+constexpr std::uintptr_t smithy_vtable = 0x5cd0330;
+constexpr std::uintptr_t inventory_vtable = 0x5c9dde0;
+constexpr std::uintptr_t tabs_vtable = 0x5c7db58;
 // The read-only section that holds the game's class vtables.
-constexpr std::uintptr_t vtables_begin = 0x57a5000;
-constexpr std::uintptr_t vtables_end = 0x6f00000;
+constexpr std::uintptr_t vtables_begin = 0x57f6000;
+constexpr std::uintptr_t vtables_end = 0x6cfa000;
 
 constexpr std::uintptr_t stage_offset = 0x128;
 constexpr std::uintptr_t dialog_offset = 0x210;
@@ -47,12 +47,12 @@ constexpr std::uintptr_t active_row_offset = 0x24c;
 constexpr std::uintptr_t full_inventory_offset = 0x1b8;
 // The smithy writes (inventory tab == 0) here when the inventory tab changes.
 constexpr std::uintptr_t equipped_only_offset = 0x234;
-constexpr std::uintptr_t scroll_to_row_rva = 0xe89a90;
-constexpr std::uintptr_t lookup_row_rva = 0xe884b0;
-constexpr std::uintptr_t select_tab_rva = 0x10a9970;
-constexpr std::uintptr_t activate_row_rva = 0x114c220;
-constexpr std::uintptr_t select_row_rva = 0x12e73c0;
-constexpr std::uintptr_t toggle_material_pane_rva = 0x12eb830;
+constexpr std::uintptr_t scroll_to_row_rva = 0xea9c50;
+constexpr std::uintptr_t lookup_row_rva = 0xea8640;
+constexpr std::uintptr_t select_tab_rva = 0x10c8130;
+constexpr std::uintptr_t activate_row_rva = 0x116c7a0;
+constexpr std::uintptr_t select_row_rva = 0x1307950;
+constexpr std::uintptr_t toggle_material_pane_rva = 0x130bdc0;
 // A batch that cannot take its next step for this long stops.
 constexpr ULONGLONG stall_timeout = 60'000;
 // The exchange request has no scene; the game applies it within a few frames.
@@ -65,7 +65,7 @@ using TabChanged = void (*)(std::uintptr_t, std::uintptr_t, std::uint8_t, std::u
 using Action = void (*)(std::uintptr_t);
 using LookupRow = std::uintptr_t (*)(std::uintptr_t, std::uint32_t);
 using ScrollToRow = bool (*)(std::uintptr_t, std::uint32_t, bool);
-using SelectTab = void (*)(std::uintptr_t, std::uint32_t, bool, bool);
+using SelectTab = void (*)(std::uintptr_t, std::uint32_t, bool, bool, bool);
 using ActivateRow = void (*)(std::uintptr_t, std::uintptr_t, std::uint32_t);
 using SelectRow = void (*)(std::uintptr_t, std::uintptr_t, std::uint32_t);
 
@@ -272,7 +272,9 @@ bool ChangeTab(std::uintptr_t root, std::uintptr_t offset, std::uint32_t index) 
         !Read(tabs + 0xd0, count) || index >= count) {
         return false;
     }
-    reinterpret_cast<SelectTab>(game_base + select_tab_rva)(tabs, index, false, true);
+    // The tab dispatcher also takes a fifth flag on the stack. Match the
+    // game's programmatic tab changes, which explicitly clear it.
+    reinterpret_cast<SelectTab>(game_base + select_tab_rva)(tabs, index, false, true, false);
     return true;
 }
 
@@ -1100,6 +1102,31 @@ struct Hook {
     void** original;
 };
 
+const Hook hooks[]{
+    {0x1306b70, {0x48,0x89,0x5c,0x24,0x18,0x55,0x56,0x57},
+        reinterpret_cast<void*>(OnSelection), reinterpret_cast<void**>(&original_selection)},
+    {0x1307440, {0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74},
+        reinterpret_cast<void*>(OnTabChanged), reinterpret_cast<void**>(&original_tab_changed)},
+};
+
+bool SmithyCodeMatches() {
+    if (!CanReadNativeFunction(lookup_row_rva, {0x48,0x89,0x5c,0x24,0x08,0x41,0xba,0xff}) ||
+        !CanReadNativeFunction(scroll_to_row_rva, {0x48,0x8b,0x81,0x08,0x01,0x00,0x00,0x4c}) ||
+        !CanReadNativeFunction(select_tab_rva, {0xe9,0x1b,0xec,0x05,0x09,0x27,0xe0,0xb2}) ||
+        !CanReadNativeFunction(activate_row_rva, {0x4c,0x8b,0x49,0x28,0x44,0x89,0x81,0x4c}) ||
+        !CanReadNativeFunction(select_row_rva, {0x48,0x85,0xd2,0x0f,0x84,0xa7,0x0c,0x00}) ||
+        !CanReadNativeFunction(toggle_material_pane_rva, {0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83}) ||
+        !ExchangeRequestAvailable(game_base)) {
+        return false;
+    }
+    for (const auto& hook : hooks) {
+        if (!CanReadNativeFunction(hook.rva, hook.prefix)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 DWORD WINAPI Start(void* module) noexcept {
     try {
         plugin_module = static_cast<HMODULE>(module);
@@ -1119,28 +1146,9 @@ DWORD WINAPI Start(void* module) noexcept {
             Note(L"BulkRefine: unsupported executable.\n");
             return 0;
         }
-        if (!CanReadNativeFunction(lookup_row_rva, {0x48,0x89,0x5c,0x24,0x08,0x41,0xba,0xff}) ||
-            !CanReadNativeFunction(scroll_to_row_rva, {0x48,0x8b,0x81,0x08,0x01,0x00,0x00,0x4c}) ||
-            !CanReadNativeFunction(select_tab_rva, {0xe9,0x7b,0x96,0x6f,0x09,0xde,0xcc,0x77}) ||
-            !CanReadNativeFunction(activate_row_rva, {0x4c,0x8b,0x49,0x28,0x44,0x89,0x81,0x4c}) ||
-            !CanReadNativeFunction(select_row_rva, {0x48,0x85,0xd2,0x0f,0x84,0xa7,0x0c,0x00}) ||
-            !CanReadNativeFunction(toggle_material_pane_rva, {0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83}) ||
-            !ExchangeRequestAvailable(game_base)) {
-            Note(L"BulkRefine: a smithy inventory call did not match the supported build.\n");
+        if (!SmithyCodeMatches()) {
+            Note(L"BulkRefine: native smithy code did not match the supported build.\n");
             return 0;
-        }
-        const Hook hooks[]{
-            {0x12e65e0, {0x48,0x89,0x5c,0x24,0x18,0x55,0x56,0x57},
-                reinterpret_cast<void*>(OnSelection), reinterpret_cast<void**>(&original_selection)},
-            {0x12e6eb0, {0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74},
-                reinterpret_cast<void*>(OnTabChanged), reinterpret_cast<void**>(&original_tab_changed)},
-        };
-        for (const auto& hook : hooks) {
-            decltype(hook.prefix) bytes{};
-            if (!Read(game_base + hook.rva, bytes) || bytes != hook.prefix) {
-                Note(L"BulkRefine: a native smithy function did not match the supported build.\n");
-                return 0;
-            }
         }
         HMODULE pinned = nullptr;
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,

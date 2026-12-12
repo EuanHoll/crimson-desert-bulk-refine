@@ -31,7 +31,9 @@ When the player confirms a refinement, the smithy stages the exchange (recipe, t
 
 ## Supported version
 
-Crimson Desert 2.06.01 on Steam for Windows (executable 1.0.0.3850). The plugin checks the executable version and the game code it calls before doing anything. On any other version it stays off and writes the reason to `BulkRefine.log`.
+Crimson Desert **2.07.01** on Steam for Windows (executable **1.0.0.4014**, Steam build 27311695). The plugin checks the executable version, the game code it calls, and the exchange field offsets before enabling the smithy hooks. On any other version it stays off and writes the reason to `BulkRefine.log`.
+
+To update an existing installation, close the game and replace `bin64\BulkRefine.asi`. Keep your existing ASI loader. After restarting, look for `native smithy hooks are active` in the latest entries of `bin64\BulkRefine.log`.
 
 ## Building
 
@@ -42,6 +44,8 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 `smithy_flow_test --render <folder>` saves the preview, progress, and notice panels as bitmaps.
+
+To check a local installation, run `build\Release\smithy_flow_test.exe --check-smithy "C:\path\to\bin64\CrimsonDesert.exe"`. This checks the smithy and exchange code without launching the game. With a save loaded, `build\Release\inventory_probe.exe (Get-Process CrimsonDesert).Id` checks the executable version and reads the character inventory twice. Neither check performs a refinement.
 
 ## Credits
 

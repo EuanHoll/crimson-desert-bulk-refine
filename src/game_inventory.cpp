@@ -11,12 +11,12 @@
 namespace bulk_refine {
 namespace {
 
-constexpr std::uintptr_t actor_manager_rva = 0x73f0cd0;
-constexpr std::uintptr_t actor_lookup_rva = 0x3ba7eb;
-constexpr std::uintptr_t holder_lookup_rva = 0x2437870;
-constexpr std::uintptr_t inventory_info_manager_rva = 0x73f2138;
+constexpr std::uintptr_t actor_manager_rva = 0x70a64f0;
+constexpr std::uintptr_t actor_lookup_rva = 0x3c0ccb;
+constexpr std::uintptr_t holder_lookup_rva = 0x2454750;
+constexpr std::uintptr_t inventory_info_manager_rva = 0x70a7090;
 // pa::InventoryInfoManager.
-constexpr std::uintptr_t inventory_info_vtable_rva = 0x5e7d218;
+constexpr std::uintptr_t inventory_info_vtable_rva = 0x5e8a480;
 constexpr std::uint16_t character_bucket = 1;
 constexpr std::size_t slot_size = 0xc8;
 constexpr std::size_t max_buckets = 128;
@@ -24,15 +24,15 @@ constexpr std::size_t max_slots_per_bucket = 4096;
 constexpr std::uint16_t empty_item_id = 0xffff;
 
 // Bag layout also documented by Seth's Private Storage Master (MIT).
-// Verified against the Steam 1.0.0.3850 (2.06.01) executable. The two reads of
-// inventory below use an owner-checked bag and verify that the slot snapshot is stable.
+// Steam 1.0.0.4014 (2.07.01). Both reads check the bag owner and must
+// return the same slot snapshot.
 constexpr std::array<std::uint8_t, 16> holder_lookup_prologue{
     0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b,
     0x41, 0x68, 0x48, 0x8b, 0xd9, 0x48, 0x8b, 0x0d,
 };
 constexpr std::array<std::uint8_t, 16> actor_lookup_instructions{
-    0x48, 0x8b, 0x0d, 0xde, 0x64, 0x03, 0x07, 0x48,
-    0x8b, 0x49, 0x58, 0xe8, 0xb5, 0x79, 0x89, 0x00,
+    0x48, 0x8b, 0x0d, 0x1e, 0x58, 0xce, 0x06, 0x48,
+    0x8b, 0x49, 0x58, 0xe8, 0xf5, 0x11, 0x8b, 0x00,
 };
 
 template <typename T>
@@ -65,7 +65,7 @@ std::uintptr_t SupportedImage(HANDLE process) {
     }
     const auto* info = static_cast<const VS_FIXEDFILEINFO*>(value);
     if (info->dwSignature != VS_FFI_SIGNATURE ||
-        info->dwFileVersionMS != MAKELONG(0, 1) || info->dwFileVersionLS != MAKELONG(3850, 0)) {
+        info->dwFileVersionMS != MAKELONG(0, 1) || info->dwFileVersionLS != MAKELONG(4014, 0)) {
         return 0;
     }
 

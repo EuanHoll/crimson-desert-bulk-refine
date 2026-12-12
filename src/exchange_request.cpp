@@ -9,30 +9,32 @@ namespace {
 
 // pa::ClientSelfContentsMiscActorComponent, at [actor+0x68]+0x168. The smithy
 // stages an exchange in it and the refinement scene sends it from there.
-constexpr std::uintptr_t exchange_component_vtable = 0x5b1ff70;
+constexpr std::uintptr_t exchange_component_vtable = 0x5b6e528;
 constexpr std::uintptr_t component_holder_offset = 0x68;
 constexpr std::uintptr_t exchange_component_offset = 0x168;
 // Builds the TrocTrItemExchangeByMultiChangeInfoReq from a staged exchange and
-// sends it (exe+0x5a89e0). It reads only the owner at +8 and the staged fields
-// below, and writes only +0x3fd.
-constexpr std::uintptr_t build_request_rva = 0x5a89e0;
-constexpr std::uintptr_t fill_request_rva = 0x5a86b0;
-constexpr std::uintptr_t send_request_rva = 0xd72590;
+// sends it. It reads only the owner at +8 and the staged fields below, and
+// writes a flag at +0x405.
+constexpr std::uintptr_t build_request_rva = 0x5bfdf0;
+constexpr std::uintptr_t fill_request_rva = 0x5bfac0;
+constexpr std::uintptr_t send_request_rva = 0xd92cc0;
 constexpr std::array<std::uint8_t, 16> build_request_prologue{
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0xac, 0x24, 0x30};
 constexpr std::array<std::uint8_t, 8> fill_request_prologue{0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c};
 constexpr std::array<std::uint8_t, 8> send_request_prologue{0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74};
 
-// Staged exchange fields.
+// In 1.0.0.4014 the staged fields moved forward eight bytes. The owner,
+// donor and target item layouts are unchanged.
 constexpr std::size_t owner_offset = 0x8;
-constexpr std::size_t recipe_offset = 0x398;
-constexpr std::size_t donors_offset = 0x3a0;
-constexpr std::size_t materials_offset = 0x3b0;
-constexpr std::size_t target_offset = 0x3d0;
-constexpr std::size_t target_override_offset = 0x3d8;
-constexpr std::size_t times_offset = 0x3f8;
-constexpr std::size_t mode_offset = 0x3fc;
-constexpr std::size_t staged_size = 0x400;
+constexpr std::size_t recipe_offset = 0x3a0;
+constexpr std::size_t donors_offset = 0x3a8;
+constexpr std::size_t materials_offset = 0x3b8;
+constexpr std::size_t target_offset = 0x3d8;
+constexpr std::size_t target_override_offset = 0x3e0;
+constexpr std::size_t times_offset = 0x400;
+constexpr std::size_t mode_offset = 0x404;
+constexpr std::size_t staged_size = 0x408;
+static_assert(mode_offset + 1 < staged_size); // The builder clears the next byte.
 // Mode 1 refines the staged target with the staged donors.
 constexpr std::uint8_t refine_mode = 1;
 
@@ -89,12 +91,29 @@ void Put(std::array<std::uint8_t, staged_size>& staged, std::size_t offset, cons
     std::memcpy(staged.data() + offset, &value, sizeof value);
 }
 
+// Function prologues survived the layout change. Also verify the actual
+// displacements used by the builder and its helper before staging any items.
+bool UsesField(std::uintptr_t displacement, std::size_t offset) {
+    std::uint32_t value = 0;
+    return Read(displacement, value) && value == offset;
+}
+
 } // namespace
 
 bool ExchangeRequestAvailable(std::uintptr_t game_base) {
-    return game_base && Matches(game_base + build_request_rva, build_request_prologue) &&
-        Matches(game_base + fill_request_rva, fill_request_prologue) &&
-        Matches(game_base + send_request_rva, send_request_prologue);
+    const auto build = game_base + build_request_rva;
+    const auto fill = game_base + fill_request_rva;
+    return game_base && Matches(build, build_request_prologue) &&
+        Matches(fill, fill_request_prologue) &&
+        Matches(game_base + send_request_rva, send_request_prologue) &&
+        UsesField(fill + 0x245, recipe_offset) &&
+        UsesField(fill + 0x1b3, donors_offset) &&
+        UsesField(fill + 0x073, materials_offset) &&
+        UsesField(fill + 0x0f1, target_offset) &&
+        UsesField(fill + 0x106, target_override_offset) &&
+        UsesField(build + 0x16a, times_offset) &&
+        UsesField(build + 0x14c, mode_offset) &&
+        UsesField(build + 0x0e1, mode_offset + 1);
 }
 
 bool SendSameEquipmentExchange(std::uintptr_t game_base, std::uintptr_t character, std::uint16_t recipe,
