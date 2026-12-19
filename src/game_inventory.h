@@ -37,8 +37,19 @@ enum class Inspection {
     inventory_unavailable,
 };
 
-// The process handle needs query and VM read access.
-std::uintptr_t FindSupportedImage(HANDLE process);
+struct ImageCheck {
+    DWORD version_ms{};
+    DWORD version_ls{};
+    std::uintptr_t base{};
+    bool holder_matches{};
+    bool actor_matches{};
+
+    bool supported() const { return base && holder_matches && actor_matches; }
+};
+
+// The process handle needs query and VM read access. An exact version match
+// allows read-only code checks. Both inventory signatures must also match.
+ImageCheck CheckImage(HANDLE process);
 Inspection InspectInventory(HANDLE process, InventorySnapshot& snapshot);
 
 } // namespace bulk_refine

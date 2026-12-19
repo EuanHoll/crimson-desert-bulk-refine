@@ -5,7 +5,11 @@ if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Crimson Desert Bulk Refine requires Windows x64.")
 endif()
 
+option(BULK_REFINE_XBOX_DEBUG "Build the experimental Xbox PC / Microsoft Store 1.0.0.4015 plugin" OFF)
 add_library(game_inventory STATIC src/game_inventory.cpp)
+if(BULK_REFINE_XBOX_DEBUG)
+    target_compile_definitions(game_inventory PUBLIC BULK_REFINE_XBOX_DEBUG)
+endif()
 target_compile_features(game_inventory PUBLIC cxx_std_20)
 target_include_directories(game_inventory PUBLIC src)
 target_link_libraries(game_inventory PRIVATE psapi version)
@@ -43,6 +47,16 @@ if(BUILD_TESTING)
     target_link_libraries(inventory_probe PRIVATE game_inventory)
     add_test(NAME rejects_unrelated_process COMMAND inventory_probe)
     add_test(NAME loads_asi COMMAND inventory_probe --module $<TARGET_FILE:BulkRefine>)
+
+    # Match the game's name and version resource, but none of its code.
+    foreach(revision IN ITEMS 4014 4015 4090)
+        add_executable(version_test_${revision} tests/version_test.cpp tests/version_test.rc)
+        target_compile_definitions(version_test_${revision} PRIVATE TEST_REVISION=${revision})
+        target_link_libraries(version_test_${revision} PRIVATE game_inventory)
+        set_target_properties(version_test_${revision} PROPERTIES OUTPUT_NAME CrimsonDesert
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures/${revision}")
+        add_test(NAME version_${revision} COMMAND version_test_${revision})
+    endforeach()
 
     add_executable(refinement_plan_test tests/refinement_plan_test.cpp)
     target_link_libraries(refinement_plan_test PRIVATE refinement_plan)

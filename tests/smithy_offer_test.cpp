@@ -83,6 +83,32 @@ int main() {
     }
     inventory.slots[0].lock_flag = 0;
 
+    // Two +3 copies and a +4 the smithy will not merge (it needs materials for
+    // +5). The +4 made from the +3 pair must not be planned into a +5.
+    InventorySnapshot capped{1, 2, {
+        {70, 1, 1, 50, 6763, 3, 0},
+        {71, 1, 1, 51, 6763, 3, 0},
+        {72, 1, 1, 52, 6763, 4, 0},
+    }};
+    const RecipeProbe below_four = [](std::uint16_t, const EquipmentCopy& copy) {
+        return std::optional<bool>{copy.level < 4};
+    };
+    const auto unchecked = PlanSmithyBatch(capped, Smithy(capped));
+    const auto checked = PlanSmithyBatch(capped, Smithy(capped), below_four);
+    const RecipeProbe unreadable = [](std::uint16_t, const EquipmentCopy&) { return std::optional<bool>{}; };
+    if (unchecked.size() != 1 || unchecked[0].plan.steps.size() != 2) {
+        return Fail("Without a recipe check, the +4 copies should chain into a +5."), EXIT_FAILURE;
+    }
+    if (checked.size() != 1 || checked[0].plan.steps.size() != 1 ||
+        checked[0].plan.steps[0].target.id != 70 || checked[0].plan.steps[0].donor.id != 71 ||
+        checked[0].plan.results.size() != 1 || checked[0].plan.results[0].copy.level != 4 ||
+        checked[0].plan.results[0].inputs.size() != 2) {
+        return Fail("A +4 the smithy does not merge was still planned into a +5."), EXIT_FAILURE;
+    }
+    if (PlanSmithyBatch(capped, Smithy(capped), unreadable)[0].plan.steps.size() != 2) {
+        return Fail("An unreadable recipe check removed a level."), EXIT_FAILURE;
+    }
+
     inventory.slots.push_back(inventory.slots.front());
     if (ReadGroup(inventory, 6698) || !PlanSmithyBatch(inventory, Smithy(inventory)).empty()) {
         return Fail("A group with a repeated instance ID was trusted."), EXIT_FAILURE;

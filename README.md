@@ -21,9 +21,9 @@ The button, preview, progress panel, and notices are borderless windows owned by
 
 ## How it decides
 
-The smithy pairs a target with the first other matching copy in bag order, so the plan pairs copies in that order. It works from the highest level down. Each new copy carries straight into the next level, where at most one other eligible copy waits. Before the preview opens, the plugin selects the first pair at each level in the live smithy and checks that the game offers the expected donor. A level whose offer differs is left out. A level that holds a protected copy is skipped whenever the game could pick it as the donor.
+The smithy pairs a target with the first other matching copy in bag order, so the plan pairs copies in that order. It works from the highest level down. Each new copy carries straight into the next level, where at most one other eligible copy waits. Before the preview opens, the plugin selects the first pair at each level in the live smithy and checks that the game offers the expected donor. A level whose offer differs is left out. A level the plan only reaches by merging, such as +4 when two +3 copies merge, is checked with a copy already at that level. The smithy lists Same Equipment for a copy even without a second one, so if it doesn't list it there (for example +4 equipment that needs materials to reach +5), the chain stops at that level. A level that holds a protected copy is skipped whenever the game could pick it as the donor.
 
-Before each step, the plugin reselects the target and confirms that the game offers the exact planned donor and Same Equipment recipe. It then sends that one pair as the game's own exchange request and waits for the inventory receipt: the target and donor are gone, one eligible copy one level higher appears, and nothing else in the inventory has changed. The new copy's instance ID is then used for later steps. If no receipt arrives within five seconds, the batch stops. `BulkRefine.log` beside the ASI records each outcome with a timestamp.
+Before each step, the plugin reselects the target and confirms that the game offers the exact planned donor and Same Equipment recipe. It then sends that one pair as the game's own exchange request and waits for the inventory receipt: the target and donor are gone, one eligible copy one level higher appears, and nothing else in the inventory has changed. The new copy's instance ID is then used for later steps. If no receipt arrives within five seconds, the batch stops. If the smithy still doesn't offer Same Equipment for a step 1.5 seconds after it is selected, the batch also stops, since the game won't merge that level. While a batch waits, it retries at most four times a second. `BulkRefine.log` beside the ASI records each outcome with a timestamp.
 
 ### How the request works
 
@@ -31,9 +31,15 @@ When the player confirms a refinement, the smithy stages the exchange (recipe, t
 
 ## Supported version
 
-Crimson Desert **2.07.01** on Steam for Windows (executable **1.0.0.4014**, Steam build 27311695). The plugin checks the executable version, the game code it calls, and the exchange field offsets before enabling the smithy hooks. On any other version it stays off and writes the reason to `BulkRefine.log`.
+Crimson Desert **2.07.03** on Steam for Windows (executable **1.0.0.4090**, Steam build 27471360). The plugin checks the executable version, the game code it calls, and the exchange field offsets before enabling the smithy hooks. On any other version it stays off and writes the reason to `BulkRefine.log`.
 
 To update an existing installation, close the game and replace `bin64\BulkRefine.asi`. Keep your existing ASI loader. After restarting, look for `native smithy hooks are active` in the latest entries of `bin64\BulkRefine.log`.
+
+### Xbox PC / Microsoft Store debug build
+
+The optional [Xbox PC debug build](https://www.nexusmods.com/crimsondesert/mods/4703?tab=files) targets `CrimsonDesert.exe` **1.0.0.4015** only. Compatibility is unconfirmed. This build logs the inventory, smithy and exchange checks and stays disabled if any fail. If all pass, it can perform real refinements.
+
+Back up your save, close the game and replace your existing `BulkRefine.asi` with the debug copy. Keep only one copy installed. Open **Refinement** and press **F8**. Check the preview and cancel first. If you choose to test a real refinement, make sure the preview contains only the pair you intend to use. Please report what happened and include the lines starting at the latest `BulkRefine Xbox PC DEBUG` entry in `BulkRefine.log`.
 
 ## Building
 
@@ -42,6 +48,8 @@ cmake -S . -B build -A x64
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
+
+To build the Xbox PC test separately, configure with `cmake -S . -B build/xbox-debug -A x64 -DBULK_REFINE_XBOX_DEBUG=ON`, then use `build/xbox-debug` in the build and test commands above. Both builds produce the same plugin filename.
 
 `smithy_flow_test --render <folder>` saves the preview, progress, and notice panels as bitmaps.
 

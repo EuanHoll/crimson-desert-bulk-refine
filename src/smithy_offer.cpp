@@ -1,6 +1,7 @@
 #include "smithy_offer.h"
 
 #include <algorithm>
+#include <ranges>
 #include <unordered_set>
 #include <utility>
 
@@ -38,7 +39,8 @@ std::optional<std::vector<EquipmentCopy>> ReadGroup(const InventorySnapshot& inv
     return group;
 }
 
-std::vector<BatchEntry> PlanSmithyBatch(const InventorySnapshot& inventory, const DonorProbe& probe) {
+std::vector<BatchEntry> PlanSmithyBatch(const InventorySnapshot& inventory, const DonorProbe& probe,
+                                        const RecipeProbe& listed) {
     std::vector<std::uint16_t> items;
     for (const auto& slot : inventory.slots) {
         if (slot.quantity == 1 && std::ranges::find(items, slot.item_id) == items.end()) {
@@ -67,6 +69,32 @@ std::vector<BatchEntry> PlanSmithyBatch(const InventorySnapshot& inventory, cons
             if (probe(item, step.target) != step.donor.id) {
                 recipes[level] = false;
                 changed = true;
+            }
+        }
+        // Levels reached only by merging have no original pair to probe. Any
+        // copy already at that level shows whether the smithy merges it at all.
+        // Leaving a level out only shortens chains, so no new level appears.
+        if (listed) {
+            for (const auto& step : plan.steps) {
+                const auto level = step.target.level;
+                if (probed[level] || !recipes[level]) {
+                    continue;
+                }
+                probed[level] = true;
+                auto copies = *ordered | std::views::filter([level](const EquipmentCopy& copy) {
+                    return copy.level == level;
+                });
+                std::vector<EquipmentCopy> candidates(copies.begin(), copies.end());
+                std::ranges::stable_partition(candidates, &EquipmentCopy::eligible);
+                for (const auto& copy : candidates) {
+                    if (const auto shown = listed(item, copy)) {
+                        if (!*shown) {
+                            recipes[level] = false;
+                            changed = true;
+                        }
+                        break;
+                    }
+                }
             }
         }
         if (changed) {

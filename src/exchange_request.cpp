@@ -9,15 +9,15 @@ namespace {
 
 // pa::ClientSelfContentsMiscActorComponent, at [actor+0x68]+0x168. The smithy
 // stages an exchange in it and the refinement scene sends it from there.
-constexpr std::uintptr_t exchange_component_vtable = 0x5b6e528;
+constexpr std::uintptr_t exchange_component_vtable = 0x5b715a8;
 constexpr std::uintptr_t component_holder_offset = 0x68;
 constexpr std::uintptr_t exchange_component_offset = 0x168;
 // Builds the TrocTrItemExchangeByMultiChangeInfoReq from a staged exchange and
 // sends it. It reads only the owner at +8 and the staged fields below, and
 // writes a flag at +0x405.
-constexpr std::uintptr_t build_request_rva = 0x5bfdf0;
-constexpr std::uintptr_t fill_request_rva = 0x5bfac0;
-constexpr std::uintptr_t send_request_rva = 0xd92cc0;
+constexpr std::uintptr_t build_request_rva = 0x5c0060;
+constexpr std::uintptr_t fill_request_rva = 0x5bfd30;
+constexpr std::uintptr_t send_request_rva = 0xd934c0;
 constexpr std::array<std::uint8_t, 16> build_request_prologue{
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0xac, 0x24, 0x30};
 constexpr std::array<std::uint8_t, 8> fill_request_prologue{0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c};

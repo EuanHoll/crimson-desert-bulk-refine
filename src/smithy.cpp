@@ -20,14 +20,14 @@
 namespace bulk_refine {
 namespace {
 
-// Steam 1.0.0.4014 (2.07.01). RTTI: pa::uiCommonScript::UIGamePlayControlRootItemEnchant,
+// Steam 1.0.0.4090 (2.07.03, build 27471360). RTTI: pa::uiCommonScript::UIGamePlayControlRootItemEnchant,
 // UIGamePlayControlCommon_ItemList and UIGamePlayControlCommon_TabBar.
-constexpr std::uintptr_t smithy_vtable = 0x5cd0330;
-constexpr std::uintptr_t inventory_vtable = 0x5c9dde0;
-constexpr std::uintptr_t tabs_vtable = 0x5c7db58;
+constexpr std::uintptr_t smithy_vtable = 0x5cd3ad8;
+constexpr std::uintptr_t inventory_vtable = 0x5ca1ac8;
+constexpr std::uintptr_t tabs_vtable = 0x5c78d70;
 // The read-only section that holds the game's class vtables.
-constexpr std::uintptr_t vtables_begin = 0x57f6000;
-constexpr std::uintptr_t vtables_end = 0x6cfa000;
+constexpr std::uintptr_t vtables_begin = 0x57f9000;
+constexpr std::uintptr_t vtables_end = 0x6cfe000;
 
 constexpr std::uintptr_t stage_offset = 0x128;
 constexpr std::uintptr_t dialog_offset = 0x210;
@@ -47,14 +47,19 @@ constexpr std::uintptr_t active_row_offset = 0x24c;
 constexpr std::uintptr_t full_inventory_offset = 0x1b8;
 // The smithy writes (inventory tab == 0) here when the inventory tab changes.
 constexpr std::uintptr_t equipped_only_offset = 0x234;
-constexpr std::uintptr_t scroll_to_row_rva = 0xea9c50;
-constexpr std::uintptr_t lookup_row_rva = 0xea8640;
-constexpr std::uintptr_t select_tab_rva = 0x10c8130;
-constexpr std::uintptr_t activate_row_rva = 0x116c7a0;
-constexpr std::uintptr_t select_row_rva = 0x1307950;
-constexpr std::uintptr_t toggle_material_pane_rva = 0x130bdc0;
+constexpr std::uintptr_t scroll_to_row_rva = 0xeaa450;
+constexpr std::uintptr_t lookup_row_rva = 0xea8e40;
+constexpr std::uintptr_t select_tab_rva = 0x10c8d20;
+constexpr std::uintptr_t activate_row_rva = 0x116eac0;
+constexpr std::uintptr_t select_row_rva = 0x1309c70;
+constexpr std::uintptr_t toggle_material_pane_rva = 0x130e0e0;
 // A batch that cannot take its next step for this long stops.
 constexpr ULONGLONG stall_timeout = 60'000;
+// The gap between attempts while a batch waits.
+constexpr ULONGLONG retry_interval = 250;
+// The smithy refreshes its recipes within a few frames of a selection. A
+// step still without Same Equipment after this long cannot be merged.
+constexpr ULONGLONG unoffered_timeout = 1500;
 // The exchange request has no scene; the game applies it within a few frames.
 constexpr ULONGLONG receipt_timeout = 5000;
 constexpr ULONGLONG stop_hold_time = 900;
@@ -108,6 +113,11 @@ struct Batch {
     std::size_t done = 0;
     bool stopping = false;
     const wchar_t* waiting = L"the smithy did not respond";
+    // A waiting batch retries at this pace, not on every timer tick, since
+    // each attempt reselects rows and tabs in the game's menu.
+    ULONGLONG retry_at = 0;
+    // When the smithy first showed the current step without Same Equipment.
+    ULONGLONG unoffered_since = 0;
 };
 
 struct InventoryRow {
@@ -572,7 +582,24 @@ std::optional<std::vector<BatchEntry>> BuildBatch(std::uintptr_t root, Inventory
         ++matched;
         return offer->donor.instance_id;
     };
-    auto entries = PlanSmithyBatch(inventory, probe);
+    // Selects a copy and reports whether the smithy lists Same Equipment for it.
+    const RecipeProbe listed = [&](std::uint16_t item, const EquipmentCopy& copy) -> std::optional<bool> {
+        const SmithyItem wanted{copy.id, item, static_cast<std::uint16_t>(copy.level), 1};
+        const auto row = std::ranges::find(*rows, wanted, &InventoryRow::item);
+        NativeItemList recipes{};
+        NativeItem target{};
+        if (row == rows->end() || !SelectInventoryRow(root, *row) || !Read(root + target_offset, target) ||
+            Item(target) != wanted || !Read(root + recipes_offset, recipes) || recipes.count > 3) {
+            return std::nullopt;
+        }
+        for (std::uint32_t index = 0; index < recipes.count; ++index) {
+            if (IsSameEquipmentRecipe(recipes, index, wanted)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto entries = PlanSmithyBatch(inventory, probe, listed);
     RestoreView(root, *view);
     std::size_t steps = 0;
     for (const auto& entry : entries) {
@@ -814,6 +841,9 @@ void ObserveReceipt() {
 
 // Logs each new reason the batch is waiting.
 void Wait(const std::wstring& reason) {
+    if (batch) {
+        batch->retry_at = GetTickCount64() + retry_interval;
+    }
     static thread_local std::wstring last;
     if (reason != last) {
         last = reason;
@@ -836,7 +866,7 @@ void AdvanceBatch() {
         return;
     }
     // A sent request is settled by its receipt.
-    if (observing) {
+    if (observing || now < batch->retry_at) {
         return;
     }
     auto& entry = batch->entries[batch->next];
@@ -896,10 +926,23 @@ void AdvanceBatch() {
         return;
     }
     if (!SelectSameEquipment(active_root, target)) {
+        // The preview could not check a level it reaches only by merging when
+        // no copy was already there. Stop instead of retrying a merge the game
+        // does not offer.
+        if (!batch->unoffered_since) {
+            batch->unoffered_since = now;
+        } else if (now - batch->unoffered_since > unoffered_timeout) {
+            RestoreView(active_root, *view);
+            const std::wstring reason = L"the game does not merge +" + std::to_wstring(target.level) +
+                L" copies of this item";
+            Halt(reason.c_str());
+            return;
+        }
         batch->waiting = L"Same Equipment was not offered";
         Wait(L"Same Equipment was not offered");
         return;
     }
+    batch->unoffered_since = 0;
     const auto offer = ReadOffer(active_root, available_offset);
     if (!offer || !NativeQuickRefineReady(active_root)) {
         batch->waiting = L"Same Equipment was not ready";
@@ -1096,6 +1139,7 @@ void OnTabChanged(std::uintptr_t root, std::uintptr_t source, std::uint8_t event
 }
 
 struct Hook {
+    const wchar_t* name;
     std::uintptr_t rva;
     std::array<std::uint8_t, 8> prefix;
     void* detour;
@@ -1103,28 +1147,38 @@ struct Hook {
 };
 
 const Hook hooks[]{
-    {0x1306b70, {0x48,0x89,0x5c,0x24,0x18,0x55,0x56,0x57},
+    {L"selection hook", 0x1308e90, {0x48,0x89,0x5c,0x24,0x18,0x55,0x56,0x57},
         reinterpret_cast<void*>(OnSelection), reinterpret_cast<void**>(&original_selection)},
-    {0x1307440, {0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74},
+    {L"tab hook", 0x1309760, {0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74},
         reinterpret_cast<void*>(OnTabChanged), reinterpret_cast<void**>(&original_tab_changed)},
 };
 
+void ReportCheck(const wchar_t* name, bool matches) {
+#ifdef BULK_REFINE_XBOX_DEBUG
+    Note((std::wstring(L"BulkRefine DEBUG: ") + name + (matches ? L" OK\n" : L" MISMATCH\n")).c_str());
+#else
+    (void)name;
+    (void)matches;
+#endif
+}
+
 bool SmithyCodeMatches() {
-    if (!CanReadNativeFunction(lookup_row_rva, {0x48,0x89,0x5c,0x24,0x08,0x41,0xba,0xff}) ||
-        !CanReadNativeFunction(scroll_to_row_rva, {0x48,0x8b,0x81,0x08,0x01,0x00,0x00,0x4c}) ||
-        !CanReadNativeFunction(select_tab_rva, {0xe9,0x1b,0xec,0x05,0x09,0x27,0xe0,0xb2}) ||
-        !CanReadNativeFunction(activate_row_rva, {0x4c,0x8b,0x49,0x28,0x44,0x89,0x81,0x4c}) ||
-        !CanReadNativeFunction(select_row_rva, {0x48,0x85,0xd2,0x0f,0x84,0xa7,0x0c,0x00}) ||
-        !CanReadNativeFunction(toggle_material_pane_rva, {0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83}) ||
-        !ExchangeRequestAvailable(game_base)) {
-        return false;
-    }
+    bool matches = true;
+    const auto check = [&](const wchar_t* name, bool ok) {
+        ReportCheck(name, ok);
+        matches = matches && ok;
+    };
+    check(L"row lookup", CanReadNativeFunction(lookup_row_rva, {0x48,0x89,0x5c,0x24,0x08,0x41,0xba,0xff}));
+    check(L"scroll", CanReadNativeFunction(scroll_to_row_rva, {0x48,0x8b,0x81,0x08,0x01,0x00,0x00,0x4c}));
+    check(L"tab selection", CanReadNativeFunction(select_tab_rva, {0xe9,0xeb,0xa8,0x1e,0x09,0x71,0x48,0x0f}));
+    check(L"row activation", CanReadNativeFunction(activate_row_rva, {0x4c,0x8b,0x49,0x28,0x44,0x89,0x81,0x4c}));
+    check(L"row selection", CanReadNativeFunction(select_row_rva, {0x48,0x85,0xd2,0x0f,0x84,0xa7,0x0c,0x00}));
+    check(L"material pane", CanReadNativeFunction(toggle_material_pane_rva, {0x48,0x89,0x5c,0x24,0x08,0x57,0x48,0x83}));
+    check(L"exchange code and layout", ExchangeRequestAvailable(game_base));
     for (const auto& hook : hooks) {
-        if (!CanReadNativeFunction(hook.rva, hook.prefix)) {
-            return false;
-        }
+        check(hook.name, CanReadNativeFunction(hook.rva, hook.prefix));
     }
-    return true;
+    return matches;
 }
 
 DWORD WINAPI Start(void* module) noexcept {
@@ -1141,13 +1195,23 @@ DWORD WINAPI Start(void* module) noexcept {
                 log_path.clear();
             }
         }
-        game_base = FindSupportedImage(GetCurrentProcess());
-        if (game_base == 0) {
+        const auto image = CheckImage(GetCurrentProcess());
+#ifdef BULK_REFINE_XBOX_DEBUG
+        wchar_t version[160]{};
+        swprintf_s(version, L"BulkRefine Xbox PC DEBUG 1: expected 1.0.0.4015, detected %u.%u.%u.%u.\n",
+                   HIWORD(image.version_ms), LOWORD(image.version_ms), HIWORD(image.version_ls), LOWORD(image.version_ls));
+        Note(version);
+#endif
+        if (!image.base) {
             Note(L"BulkRefine: unsupported executable.\n");
             return 0;
         }
-        if (!SmithyCodeMatches()) {
-            Note(L"BulkRefine: native smithy code did not match the supported build.\n");
+        ReportCheck(L"inventory holder", image.holder_matches);
+        ReportCheck(L"actor lookup", image.actor_matches);
+        game_base = image.base;
+        if (!SmithyCodeMatches() || !image.supported()) {
+            game_base = 0;
+            Note(L"BulkRefine: incompatible game code. No hooks installed.\n");
             return 0;
         }
         HMODULE pinned = nullptr;

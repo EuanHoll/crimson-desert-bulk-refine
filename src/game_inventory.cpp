@@ -11,12 +11,12 @@
 namespace bulk_refine {
 namespace {
 
-constexpr std::uintptr_t actor_manager_rva = 0x70a64f0;
-constexpr std::uintptr_t actor_lookup_rva = 0x3c0ccb;
-constexpr std::uintptr_t holder_lookup_rva = 0x2454750;
-constexpr std::uintptr_t inventory_info_manager_rva = 0x70a7090;
+constexpr std::uintptr_t actor_manager_rva = 0x70aa5b0;
+constexpr std::uintptr_t actor_lookup_rva = 0x3c0eab;
+constexpr std::uintptr_t holder_lookup_rva = 0x2456f10;
+constexpr std::uintptr_t inventory_info_manager_rva = 0x70ab150;
 // pa::InventoryInfoManager.
-constexpr std::uintptr_t inventory_info_vtable_rva = 0x5e8a480;
+constexpr std::uintptr_t inventory_info_vtable_rva = 0x5e8e088;
 constexpr std::uint16_t character_bucket = 1;
 constexpr std::size_t slot_size = 0xc8;
 constexpr std::size_t max_buckets = 128;
@@ -24,15 +24,15 @@ constexpr std::size_t max_slots_per_bucket = 4096;
 constexpr std::uint16_t empty_item_id = 0xffff;
 
 // Bag layout also documented by Seth's Private Storage Master (MIT).
-// Steam 1.0.0.4014 (2.07.01). Both reads check the bag owner and must
+// Steam 1.0.0.4090 (2.07.03, build 27471360). Both reads check the bag owner and must
 // return the same slot snapshot.
 constexpr std::array<std::uint8_t, 16> holder_lookup_prologue{
     0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b,
     0x41, 0x68, 0x48, 0x8b, 0xd9, 0x48, 0x8b, 0x0d,
 };
 constexpr std::array<std::uint8_t, 16> actor_lookup_instructions{
-    0x48, 0x8b, 0x0d, 0x1e, 0x58, 0xce, 0x06, 0x48,
-    0x8b, 0x49, 0x58, 0xe8, 0xf5, 0x11, 0x8b, 0x00,
+    0x48, 0x8b, 0x0d, 0xfe, 0x96, 0xce, 0x06, 0x48,
+    0x8b, 0x49, 0x58, 0xe8, 0x75, 0x17, 0x8b, 0x00,
 };
 
 template <typename T>
@@ -43,15 +43,17 @@ bool Read(HANDLE process, std::uintptr_t address, T& value) {
         read == sizeof value;
 }
 
-std::uintptr_t SupportedImage(HANDLE process) {
+} // namespace
+
+ImageCheck CheckImage(HANDLE process) {
     std::wstring path(32768, L'\0');
     DWORD length = static_cast<DWORD>(path.size());
     if (!QueryFullProcessImageNameW(process, 0, path.data(), &length)) {
-        return 0;
+        return {};
     }
     path.resize(length);
     if (_wcsicmp(path.c_str() + path.find_last_of(L"\\/") + 1, L"CrimsonDesert.exe") != 0) {
-        return 0;
+        return {};
     }
 
     DWORD ignored = 0;
@@ -61,28 +63,38 @@ std::uintptr_t SupportedImage(HANDLE process) {
     UINT value_size = 0;
     if (size == 0 || !GetFileVersionInfoW(path.c_str(), 0, size, version.data()) ||
         !VerQueryValueW(version.data(), L"\\", &value, &value_size) || value_size < sizeof(VS_FIXEDFILEINFO)) {
-        return 0;
+        return {};
     }
     const auto* info = static_cast<const VS_FIXEDFILEINFO*>(value);
-    if (info->dwSignature != VS_FFI_SIGNATURE ||
-        info->dwFileVersionMS != MAKELONG(0, 1) || info->dwFileVersionLS != MAKELONG(4014, 0)) {
-        return 0;
+    if (info->dwSignature != VS_FFI_SIGNATURE) {
+        return {};
+    }
+    ImageCheck check{info->dwFileVersionMS, info->dwFileVersionLS};
+#ifdef BULK_REFINE_XBOX_DEBUG
+    constexpr WORD revision = 4015;
+#else
+    constexpr WORD revision = 4090;
+#endif
+    if (check.version_ms != MAKELONG(0, 1) || check.version_ls != MAKELONG(revision, 0)) {
+        return check;
     }
 
     HMODULE image = nullptr;
     DWORD required = 0;
     if (!EnumProcessModules(process, &image, sizeof image, &required) || required < sizeof image) {
-        return 0;
+        return check;
     }
-    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    check.base = reinterpret_cast<std::uintptr_t>(image);
     std::array<std::uint8_t, holder_lookup_prologue.size()> holder_bytes{};
     std::array<std::uint8_t, actor_lookup_instructions.size()> actor_bytes{};
-    if (!Read(process, base + holder_lookup_rva, holder_bytes) || holder_bytes != holder_lookup_prologue ||
-        !Read(process, base + actor_lookup_rva, actor_bytes) || actor_bytes != actor_lookup_instructions) {
-        return 0;
-    }
-    return base;
+    check.holder_matches = Read(process, check.base + holder_lookup_rva, holder_bytes) &&
+        holder_bytes == holder_lookup_prologue;
+    check.actor_matches = Read(process, check.base + actor_lookup_rva, actor_bytes) &&
+        actor_bytes == actor_lookup_instructions;
+    return check;
 }
+
+namespace {
 
 template <typename T>
 T Field(const std::array<std::byte, slot_size>& bytes, std::size_t offset) {
@@ -198,16 +210,13 @@ bool ReadSnapshot(HANDLE process, std::uintptr_t base, InventorySnapshot& snapsh
 
 } // namespace
 
-std::uintptr_t FindSupportedImage(HANDLE process) {
-    return SupportedImage(process);
-}
-
 Inspection InspectInventory(HANDLE process, InventorySnapshot& snapshot) {
     snapshot = {};
-    const auto base = FindSupportedImage(process);
-    if (base == 0) {
+    const auto check = CheckImage(process);
+    if (!check.supported()) {
         return Inspection::unsupported_build;
     }
+    const auto base = check.base;
     InventorySnapshot first{};
     InventorySnapshot second{};
     if (!ConfirmCharacterBucket(process, base) || !ReadSnapshot(process, base, first) ||
