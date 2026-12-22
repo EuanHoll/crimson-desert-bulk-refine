@@ -33,10 +33,16 @@ int main(int argc, char**) {
     simple[6] = 0x80;
     simple[5] = 0x48;
     const auto cancel = DecodePlayStationButtons(0x0ce6, simple);
-    usb[8] = 0x24;
+    usb[8] = 0x25;
     const auto confirm = DecodePlayStationButtons(0x0ce6, usb);
+    usb[8] = 0x02;
+    const auto right = DecodePlayStationButtons(0x0ce6, usb);
+    if (!right || !right->right || right->left || right->up || right->down) {
+        return EXIT_FAILURE;
+    }
     if (!cancel || cancel->shortcut || !cancel->back || cancel->confirm || cancel->up || cancel->down ||
         !confirm || !confirm->confirm || !confirm->down || confirm->back ||
+        !confirm->left || confirm->right || cancel->left || cancel->right ||
         DecodePlayStationButtons(0x1234, simple).has_value() ||
         DecodePlayStationButtons(0x0ce6, std::span(simple).first(6)).has_value()) {
         return EXIT_FAILURE;

@@ -95,6 +95,8 @@ std::optional<ControllerButtons> DecodePlayStationButtons(std::uint16_t product,
         (face & 0x40) != 0,
         direction == 0 || direction == 1 || direction == 7,
         direction >= 3 && direction <= 5,
+        direction >= 5 && direction <= 7,
+        direction >= 1 && direction <= 3,
     };
 }
 
@@ -133,6 +135,8 @@ ControllerButtons ReadPlayStationButtons() {
             pressed.back |= it->buttons.back;
             pressed.up |= it->buttons.up;
             pressed.down |= it->buttons.down;
+            pressed.left |= it->buttons.left;
+            pressed.right |= it->buttons.right;
         }
         ++it;
     }

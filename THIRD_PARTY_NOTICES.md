@@ -1,6 +1,6 @@
 # Third-party notices
 
-`src/equipment_names.inc` contains English equipment names taken from [Master Looter](https://github.com/shin2344234/master-looter) (`mod/data/MasterLooter.items.tsv` at commit `d8df567414d231ab6e54a8b1ab4f8f1c719f551f`). That data is used under the MIT License, not the PolyForm Noncommercial License that covers the rest of this project:
+`src/item_names.inc` contains item keys with English equipment and material names taken from [Master Looter](https://github.com/shin2344234/master-looter) (`mod/data/MasterLooter.items.tsv` at commit `d8df567414d231ab6e54a8b1ab4f8f1c719f551f`). That data is used under the MIT License, not the PolyForm Noncommercial License that covers the rest of this project:
 
 ```
 MIT License

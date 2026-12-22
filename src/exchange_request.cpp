@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <vector>
 
 namespace bulk_refine {
 namespace {
@@ -116,20 +117,22 @@ bool ExchangeRequestAvailable(std::uintptr_t game_base) {
         UsesField(build + 0x0e1, mode_offset + 1);
 }
 
-bool SendSameEquipmentExchange(std::uintptr_t game_base, std::uintptr_t character, std::uint16_t recipe,
-                               const InventorySlot& target, const InventorySlot& donor) {
+namespace {
+
+// Stages a private copy of the exchange, so the game's own component is never
+// changed, and sends it with the game's request builder.
+bool SendExchange(std::uintptr_t game_base, std::uintptr_t character, std::uint16_t recipe,
+                  const InventorySlot& target, std::span<const StagedDonor> donors) {
     std::uintptr_t holder = 0;
     std::uintptr_t component = 0;
     std::uintptr_t vtable = 0;
     std::uintptr_t owner = 0;
-    if (!ExchangeRequestAvailable(game_base) || recipe == 0xffff ||
+    if (!ExchangeRequestAvailable(game_base) || recipe == 0xffff || target.quantity != 1 ||
+        donors.empty() || donors.size() > max_stacks ||
         !Read(character + component_holder_offset, holder) ||
         !Read(holder + exchange_component_offset, component) ||
         !Read(component, vtable) || vtable != game_base + exchange_component_vtable ||
-        !Read(component + owner_offset, owner) || owner != character ||
-        target.instance_id == donor.instance_id || target.item_id != donor.item_id ||
-        target.subtype != donor.subtype || target.quantity != 1 || donor.quantity != 1 ||
-        target.bucket != donor.bucket) {
+        !Read(component + owner_offset, owner) || owner != character) {
         return false;
     }
 
@@ -137,25 +140,62 @@ bool SendSameEquipmentExchange(std::uintptr_t game_base, std::uintptr_t characte
     staged_target.quantity = target.quantity;
     staged_target.bucket = target.bucket;
     staged_target.slot = target.slot;
-    StagedDonor staged_donor{donor.instance_id, donor.item_id, donor.item_id, donor.subtype,
-                             donor.bucket, donor.slot};
-    staged_donor.quantity = donor.quantity;
+    // A worn target is named by its equipment slot instead of an inventory slot.
+    const std::uint64_t target_override = target.equipped
+        ? (UINT64_MAX & ~std::uint64_t{0xffff}) | target.slot : UINT64_MAX;
+    const auto count = static_cast<std::uint32_t>(donors.size());
 
-    // A private staged exchange, so the game's own component is never changed.
     alignas(16) std::array<std::uint8_t, staged_size> staged{};
     Put(staged, 0, vtable);
     Put(staged, owner_offset, owner);
     Put(staged, recipe_offset, recipe);
-    Put(staged, donors_offset, NativeList{reinterpret_cast<std::uintptr_t>(&staged_donor), 1, 1});
+    Put(staged, donors_offset, NativeList{reinterpret_cast<std::uintptr_t>(donors.data()), count, count});
     Put(staged, materials_offset, NativeList{0, 0, 0});
     Put(staged, target_offset, reinterpret_cast<std::uintptr_t>(&staged_target));
-    Put(staged, target_override_offset, UINT64_MAX);
+    Put(staged, target_override_offset, target_override);
     Put(staged, times_offset, std::uint32_t{1});
     Put(staged, mode_offset, refine_mode);
 
     using BuildRequest = void (*)(void*);
     reinterpret_cast<BuildRequest>(game_base + build_request_rva)(staged.data());
     return true;
+}
+
+StagedDonor Donor(const InventorySlot& slot, std::int64_t quantity) {
+    StagedDonor donor{slot.instance_id, slot.item_id, slot.item_id, slot.subtype, slot.bucket, slot.slot};
+    donor.quantity = quantity;
+    return donor;
+}
+
+} // namespace
+
+bool SendSameEquipmentExchange(std::uintptr_t game_base, std::uintptr_t character, std::uint16_t recipe,
+                               const InventorySlot& target, const InventorySlot& donor) {
+    if (target.instance_id == donor.instance_id || target.item_id != donor.item_id ||
+        target.subtype != donor.subtype || donor.quantity != 1 || target.bucket != donor.bucket ||
+        target.equipped || donor.equipped) {
+        return false;
+    }
+    const std::array donors{Donor(donor, donor.quantity)};
+    return SendExchange(game_base, character, recipe, target, donors);
+}
+
+bool SendMaterialExchange(std::uintptr_t game_base, std::uintptr_t character, std::uint16_t recipe,
+                          const InventorySlot& target, std::span<const StackUse> materials) {
+    if (target.equipped != (target.bucket == 0xffff)) {
+        return false;
+    }
+    std::vector<StagedDonor> donors;
+    donors.reserve(materials.size());
+    for (const auto& [slot, quantity] : materials) {
+        if (slot.equipped || slot.lock_flag != 0 || slot.reserved || slot.customized || slot.subtype != 0 ||
+            slot.item_id == target.item_id || slot.instance_id == target.instance_id ||
+            quantity <= 0 || quantity > slot.quantity) {
+            return false;
+        }
+        donors.push_back(Donor(slot, quantity));
+    }
+    return SendExchange(game_base, character, recipe, target, donors);
 }
 
 } // namespace bulk_refine

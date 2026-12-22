@@ -2,6 +2,7 @@
 
 #include <Psapi.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
@@ -17,8 +18,11 @@ constexpr std::uintptr_t holder_lookup_rva = 0x2456f10;
 constexpr std::uintptr_t inventory_info_manager_rva = 0x70ab150;
 // pa::InventoryInfoManager.
 constexpr std::uintptr_t inventory_info_vtable_rva = 0x5e8e088;
-constexpr std::uint16_t character_bucket = 1;
 constexpr std::size_t slot_size = 0xc8;
+// Worn gear uses the same item layout, followed by its equipment slot.
+constexpr std::uintptr_t equipment_vtable_rva = 0x5ba8648;
+constexpr std::size_t equipped_item_size = 0xd0;
+constexpr std::uint32_t max_equipped = 128;
 constexpr std::size_t max_buckets = 128;
 constexpr std::size_t max_slots_per_bucket = 4096;
 constexpr std::uint16_t empty_item_id = 0xffff;
@@ -138,74 +142,162 @@ bool ConfirmCharacterBucket(HANDLE process, std::uintptr_t base) {
         Read(process, name_data, name) && std::memcmp(name.data(), "Character", name.size()) == 0;
 }
 
-bool ReadSnapshot(HANDLE process, std::uintptr_t base, InventorySnapshot& snapshot) {
+InventorySlot Slot(HANDLE process, const std::array<std::byte, slot_size>& bytes, std::uint16_t bucket,
+                   std::uint16_t slot) {
+    return {
+        Field<std::uint64_t>(bytes, 0x00),
+        Field<std::int64_t>(bytes, 0x10),
+        bucket,
+        slot,
+        Field<std::uint16_t>(bytes, 0x08),
+        Field<std::uint16_t>(bytes, 0x0a),
+        Field<std::uint8_t>(bytes, 0xa1),
+        Customized(process, bytes),
+    };
+}
+
+struct ActorItems {
+    std::uintptr_t actor;
+    std::uintptr_t component;
+    std::uintptr_t inventory;
+    std::uintptr_t buckets;
+    std::uint32_t bucket_count;
+};
+
+bool FindActorItems(HANDLE process, std::uintptr_t base, ActorItems& items) {
     std::uintptr_t actor_state = 0;
     std::uintptr_t manager = 0;
     std::uintptr_t user = 0;
-    std::uintptr_t actor = 0;
-    std::uintptr_t component = 0;
-    std::uintptr_t inventory = 0;
     std::uintptr_t owner = 0;
-    std::uintptr_t buckets = 0;
-    std::uint32_t bucket_count = 0;
-    if (!Read(process, base + actor_manager_rva, actor_state) ||
-        !Read(process, actor_state + 0x30, manager) ||
-        !Read(process, manager + 0x58, user) ||
-        !Read(process, user + 0xd8, actor) ||
-        !Read(process, actor + 0x68, component) ||
-        !Read(process, component + 0xb8, inventory) ||
-        !Read(process, inventory + 8, owner) || owner != actor ||
-        !Read(process, inventory + 0x18, buckets) ||
-        !Read(process, inventory + 0x20, bucket_count) ||
-        bucket_count == 0 || bucket_count > max_buckets) {
+    return Read(process, base + actor_manager_rva, actor_state) &&
+        Read(process, actor_state + 0x30, manager) &&
+        Read(process, manager + 0x58, user) &&
+        Read(process, user + 0xd8, items.actor) &&
+        Read(process, items.actor + 0x68, items.component) &&
+        Read(process, items.component + 0xb8, items.inventory) &&
+        Read(process, items.inventory + 8, owner) && owner == items.actor &&
+        Read(process, items.inventory + 0x18, items.buckets) &&
+        Read(process, items.inventory + 0x20, items.bucket_count) &&
+        items.bucket_count != 0 && items.bucket_count <= max_buckets;
+}
+
+// Items the inventory lists as unavailable to recipes: 12 bytes each, ID first.
+bool ReadReserved(HANDLE process, std::uintptr_t bucket, std::vector<std::uint16_t>& reserved) {
+    std::uintptr_t items = 0;
+    std::uint32_t count = 0;
+    if (!Read(process, bucket + 0x20, items) || !Read(process, bucket + 0x28, count) ||
+        count > max_slots_per_bucket || (count != 0 && items == 0)) {
         return false;
     }
+    for (std::uint32_t index = 0; index < count; ++index) {
+        std::uint16_t item = 0;
+        if (!Read(process, items + 12 * index, item)) {
+            return false;
+        }
+        reserved.push_back(item);
+    }
+    return true;
+}
 
-    snapshot.character = actor;
-    snapshot.bag = inventory;
-    bool found = false;
-    for (std::uint32_t index = 0; index < bucket_count; ++index) {
+// Appends one inventory's occupied slots. `found` stays false when the
+// character has no such inventory.
+bool ReadBucket(HANDLE process, const ActorItems& items, std::uint16_t wanted, bool with_reserved,
+                std::vector<InventorySlot>& result, bool& found) {
+    found = false;
+    for (std::uint32_t index = 0; index < items.bucket_count; ++index) {
         std::uintptr_t bucket = 0;
         std::uint16_t bucket_id = 0;
-        if (!Read(process, buckets + index * sizeof bucket, bucket) ||
+        if (!Read(process, items.buckets + index * sizeof bucket, bucket) ||
             !Read(process, bucket + 0x10, bucket_id)) {
             return false;
         }
-        if (bucket_id != character_bucket) {
+        if (bucket_id != wanted) {
             continue;
         }
         std::uintptr_t slots = 0;
         std::uint16_t slot_count = 0;
+        std::vector<std::uint16_t> reserved;
         if (found || !Read(process, bucket, slots) ||
             !Read(process, bucket + 0x08, slot_count) ||
-            slot_count > max_slots_per_bucket || (slot_count != 0 && slots == 0)) {
+            slot_count > max_slots_per_bucket || (slot_count != 0 && slots == 0) ||
+            (with_reserved && !ReadReserved(process, bucket, reserved))) {
             return false;
         }
         found = true;
-        snapshot.slots.reserve(slot_count);
+        result.reserve(result.size() + slot_count);
         for (std::uint16_t index_in_bucket = 0; index_in_bucket < slot_count; ++index_in_bucket) {
             std::array<std::byte, slot_size> bytes{};
             if (!Read(process, slots + slot_size * index_in_bucket, bytes)) {
                 return false;
             }
-            const auto item = Field<std::uint16_t>(bytes, 0x08);
-            const auto quantity = Field<std::int64_t>(bytes, 0x10);
-            if (item == empty_item_id || quantity <= 0) {
+            if (Field<std::uint16_t>(bytes, 0x08) == empty_item_id || Field<std::int64_t>(bytes, 0x10) <= 0) {
                 continue;
             }
-            snapshot.slots.push_back({
-                Field<std::uint64_t>(bytes, 0x00),
-                quantity,
-                bucket_id,
-                index_in_bucket,
-                item,
-                Field<std::uint16_t>(bytes, 0x0a),
-                Field<std::uint8_t>(bytes, 0xa1),
-                Customized(process, bytes),
-            });
+            auto slot = Slot(process, bytes, bucket_id, index_in_bucket);
+            slot.reserved = std::ranges::find(reserved, slot.item_id) != reserved.end();
+            result.push_back(slot);
         }
     }
+    return true;
+}
+
+bool ReadSnapshot(HANDLE process, std::uintptr_t base, InventorySnapshot& snapshot) {
+    ActorItems items{};
+    bool found = false;
+    if (!FindActorItems(process, base, items) ||
+        !ReadBucket(process, items, character_bucket, false, snapshot.slots, found)) {
+        return false;
+    }
+    snapshot.character = items.actor;
+    snapshot.bag = items.inventory;
     return found;
+}
+
+bool ReadEquipped(HANDLE process, std::uintptr_t base, const ActorItems& items,
+                  std::vector<InventorySlot>& equipped) {
+    std::uintptr_t component = 0;
+    std::uintptr_t vtable = 0;
+    std::uintptr_t owner = 0;
+    std::uintptr_t table = 0;
+    std::uintptr_t entries = 0;
+    std::uint32_t count = 0;
+    if (!Read(process, items.component + 0x38, component) || !Read(process, component, vtable) ||
+        vtable != base + equipment_vtable_rva || !Read(process, component + 8, owner) || owner != items.actor ||
+        !Read(process, component + 0xa0, table) || !Read(process, table + 8, entries) ||
+        !Read(process, table + 0x10, count) || count > max_equipped || (count != 0 && entries == 0)) {
+        return false;
+    }
+    for (std::uint32_t index = 0; index < count; ++index) {
+        std::array<std::byte, slot_size> bytes{};
+        std::uint16_t slot = 0;
+        const auto entry = entries + equipped_item_size * index;
+        if (!Read(process, entry, bytes) || !Read(process, entry + slot_size, slot)) {
+            return false;
+        }
+        if (Field<std::uint16_t>(bytes, 0x08) != empty_item_id && Field<std::int64_t>(bytes, 0x10) > 0) {
+            equipped.push_back(Slot(process, bytes, 0xffff, slot));
+            equipped.back().equipped = true;
+        }
+    }
+    return true;
+}
+
+bool ReadHoldings(HANDLE process, std::uintptr_t base, std::span<const std::uint16_t> buckets, Holdings& holdings) {
+    ActorItems items{};
+    if (!FindActorItems(process, base, items)) {
+        return false;
+    }
+    bool character_found = false;
+    for (const auto bucket : buckets) {
+        bool found = false;
+        if (!ReadBucket(process, items, bucket, true, holdings.slots, found)) {
+            return false;
+        }
+        character_found |= found && bucket == character_bucket;
+    }
+    holdings.character = items.actor;
+    holdings.bag = items.inventory;
+    return character_found && ReadEquipped(process, base, items, holdings.equipped);
 }
 
 } // namespace
@@ -224,6 +316,22 @@ Inspection InspectInventory(HANDLE process, InventorySnapshot& snapshot) {
         return Inspection::inventory_unavailable;
     }
     snapshot = std::move(first);
+    return Inspection::ready;
+}
+
+Inspection InspectHoldings(HANDLE process, std::span<const std::uint16_t> buckets, Holdings& holdings) {
+    holdings = {};
+    const auto check = CheckImage(process);
+    if (!check.supported()) {
+        return Inspection::unsupported_build;
+    }
+    Holdings first{};
+    Holdings second{};
+    if (!ConfirmCharacterBucket(process, check.base) || !ReadHoldings(process, check.base, buckets, first) ||
+        !ReadHoldings(process, check.base, buckets, second) || first != second) {
+        return Inspection::inventory_unavailable;
+    }
+    holdings = std::move(first);
     return Inspection::ready;
 }
 

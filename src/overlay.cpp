@@ -65,12 +65,15 @@ struct Panel {
     double scale;
     bool activates = false;
     Gdi title, body, strong, small, level;
+    // The key that will answer this panel when it is released.
+    WPARAM answer_key = 0;
 
     int S(double value) const { return static_cast<int>(std::lround(value * scale)); }
 
     virtual void Paint(HDC dc, const RECT& client) = 0;
     virtual void Click(POINT) {}
     virtual bool Key(WPARAM) { return false; }
+    virtual void Answer(bool) {}
     virtual void Wheel(int) {}
     virtual void Timer() {}
     virtual void Destroyed() {}
@@ -225,6 +228,39 @@ std::wstring Level(unsigned level) {
     return L"+" + std::to_wstring(level);
 }
 
+// Draws a panel button that ends at `right` and returns its box.
+RECT Button(const Panel& panel, HDC dc, const Prompt& prompt, const std::wstring& label, int right, int center,
+            bool primary) {
+    const int label_width = TextWidth(dc, label, panel.strong.font());
+    const int width = panel.S(14) + panel.S(26) + panel.S(8) + label_width + panel.S(16);
+    const RECT box{right - width, center - panel.S(20), right, center + panel.S(20)};
+    if (primary) {
+        Fill(dc, box, raised);
+        Frame(dc, box, gold);
+    } else {
+        Frame(dc, box, edge);
+    }
+    const int chip = Chip(panel, dc, prompt, box.left + panel.S(14), center, primary ? gold : dim,
+                          primary ? raised : background);
+    Text(dc, label, {box.left + panel.S(14) + chip + panel.S(8), box.top, box.right, box.bottom},
+         panel.strong.font(), primary ? text : dim, DT_LEFT);
+    return box;
+}
+
+// A solid triangle pointing left (-1) or right (1).
+void Arrow(const Panel& panel, HDC dc, int x, int center, int direction, COLORREF color) {
+    const int half = panel.S(6);
+    const POINT points[]{{x + half * direction, center}, {x - half * direction, center - half},
+                         {x - half * direction, center + half}};
+    Gdi brush(CreateSolidBrush(color));
+    Gdi pen(CreatePen(PS_SOLID, 1, color));
+    const auto old_brush = SelectObject(dc, brush);
+    const auto old_pen = SelectObject(dc, pen);
+    Polygon(dc, points, 3);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+}
+
 LRESULT CALLBACK PanelProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     auto* panel = reinterpret_cast<Panel*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_NCCREATE) {
@@ -269,6 +305,18 @@ LRESULT CALLBACK PanelProc(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         if (panel->Key(wparam)) {
             return 0;
         }
+        break;
+    case WM_KEYUP:
+        // Closing on the press would hand the game a key that is still down,
+        // and Esc would then close the smithy too.
+        if (panel->answer_key && panel->answer_key == wparam) {
+            panel->answer_key = 0;
+            panel->Answer(wparam == VK_RETURN || wparam == VK_SPACE);
+            return 0;
+        }
+        break;
+    case WM_KILLFOCUS:
+        panel->answer_key = 0;
         break;
     case WM_MOUSEWHEEL:
         panel->Wheel(GET_WHEEL_DELTA_WPARAM(wparam));
@@ -396,6 +444,8 @@ struct PreviewPanel final : Panel {
         DestroyWindow(self);
     }
 
+    void Answer(bool approve) override { Finish(approve); }
+
     void Destroyed() override {
         if (!closed) {
             closed = true;
@@ -416,11 +466,9 @@ struct PreviewPanel final : Panel {
         switch (key) {
         case VK_RETURN:
         case VK_SPACE:
-            Finish(true);
-            return true;
         case VK_ESCAPE:
         case VK_BACK:
-            Finish(false);
+            answer_key = key;
             return true;
         case VK_UP:
             ScrollBy(-S(row_height) * 2);
@@ -550,35 +598,211 @@ struct PreviewPanel final : Panel {
         Text(dc, L"Equipped, locked and customized gear is never used.",
              {left, center - S(14), right, center + S(14)}, small.font(), dim, DT_LEFT);
 
-        const auto button = [&](const Prompt& prompt, const wchar_t* label, int button_right, bool primary) {
-            const int label_width = TextWidth(dc, label, strong.font());
-            const int width = S(14) + S(26) + S(8) + label_width + S(16);
-            const RECT box{button_right - width, center - S(20), button_right, center + S(20)};
-            if (primary) {
-                Fill(dc, box, raised);
-                Frame(dc, box, gold);
-            } else {
-                Frame(dc, box, edge);
-            }
-            const int chip = Chip(*this, dc, prompt, box.left + S(14), center, primary ? gold : dim,
-                                  primary ? raised : background);
-            Text(dc, label, {box.left + S(14) + chip + S(8), box.top, box.right, box.bottom},
-                 strong.font(), primary ? text : dim, DT_LEFT);
-            return box;
-        };
-        cancel = button(BackPrompt(prompts), L"Cancel", right, false);
-        confirm = button(ConfirmPrompt(prompts), L"Refine all", cancel.left - S(12), true);
+        cancel = Button(*this, dc, BackPrompt(prompts), L"Cancel", right, center, false);
+        confirm = Button(*this, dc, ConfirmPrompt(prompts), L"Refine all", cancel.left - S(12), center, true);
     }
 };
 
-// ---- Action button ------------------------------------------------------
+// ---- Refine to Max ------------------------------------------------------
+
+constexpr double upgrade_width = 720;
+constexpr double selector_height = 70;
+constexpr double pips_height = 26;
+constexpr double limit_height = 44;
+constexpr unsigned pip_count = 10;
+
+struct UpgradePanel final : Panel {
+    UpgradePanel(HWND owner_window, Upgrade shown_upgrade, Prompts shown, std::function<void(std::size_t)> done)
+        : Panel(owner_window), upgrade(std::move(shown_upgrade)), prompts(shown), on_close(std::move(done)),
+          chosen(upgrade.targets.size() - 1) {
+        activates = true;
+    }
+
+    Upgrade upgrade;
+    Prompts prompts;
+    std::function<void(std::size_t)> on_close;
+    bool closed = false;
+    std::size_t chosen;
+    RECT lower{};
+    RECT raise{};
+    RECT confirm{};
+    RECT cancel{};
+
+    int Height() const {
+        std::size_t rows = 0;
+        for (const auto& target : upgrade.targets) {
+            rows = std::max(rows, target.materials.size());
+        }
+        return S(padding) / 2 + S(header_height + selector_height + pips_height + columns_height) +
+            S(row_height) * static_cast<int>(rows) + S(limit_height + footer_height);
+    }
+
+    void Finish(bool approve) {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        const auto done = on_close;
+        const HWND self = window;
+        done(approve ? chosen + 1 : 0);
+        DestroyWindow(self);
+    }
+
+    void Answer(bool approve) override { Finish(approve); }
+
+    void Destroyed() override {
+        if (!closed) {
+            closed = true;
+            on_close(0);
+        }
+    }
+
+    void Step(int direction) {
+        if (direction < 0 ? chosen > 0 : chosen + 1 < upgrade.targets.size()) {
+            chosen += direction < 0 ? -1 : 1;
+            InvalidateRect(window, nullptr, FALSE);
+        }
+    }
+
+    bool Key(WPARAM key) override {
+        switch (key) {
+        case VK_RETURN:
+        case VK_SPACE:
+        case VK_ESCAPE:
+        case VK_BACK:
+            answer_key = key;
+            return true;
+        case VK_LEFT:
+        case VK_DOWN:
+            Step(-1);
+            return true;
+        case VK_RIGHT:
+        case VK_UP:
+            Step(1);
+            return true;
+        }
+        return false;
+    }
+
+    void Wheel(int delta) override { Step(delta); }
+
+    void Click(POINT point) override {
+        if (PtInRect(&confirm, point)) {
+            Finish(true);
+        } else if (PtInRect(&cancel, point)) {
+            Finish(false);
+        } else if (PtInRect(&lower, point)) {
+            Step(-1);
+        } else if (PtInRect(&raise, point)) {
+            Step(1);
+        }
+    }
+
+    RECT PaintStepper(HDC dc, int left, int center, int direction, bool enabled) const {
+        const RECT box{left, center - S(17), left + S(34), center + S(17)};
+        Fill(dc, box, enabled ? raised : background);
+        Frame(dc, box, enabled ? edge : faint);
+        Arrow(*this, dc, (box.left + box.right) / 2, center, direction, enabled ? gold : faint);
+        return box;
+    }
+
+    void Paint(HDC dc, const RECT& client) override {
+        Chrome(*this, dc, client);
+        const auto& target = upgrade.targets[chosen];
+        const int left = client.left + S(padding);
+        const int right = client.right - S(padding);
+        int y = client.top + S(padding) / 2;
+
+        Text(dc, L"Refine to Max", {left, y, right, y + S(44)}, title.font(), gold, DT_LEFT);
+        y += S(40);
+        const int badge = upgrade.equipped ? S(90) : 0;
+        const int name_width = std::min(TextWidth(dc, upgrade.name, strong.font()), right - left - badge);
+        Text(dc, upgrade.name, {left, y, left + name_width + 1, y + S(30)}, strong.font(), text,
+             DT_LEFT | DT_END_ELLIPSIS);
+        if (upgrade.equipped) {
+            Text(dc, L"·  Equipped", {left + name_width + S(8), y, right, y + S(30)}, body.font(), dim, DT_LEFT);
+        }
+        y = client.top + S(padding) / 2 + S(header_height);
+        Line(dc, left, y, right, y, faint, 1);
+
+        const int middle = (left + right) / 2;
+        const int center = y + S(selector_height) / 2 + S(4);
+        Text(dc, Level(upgrade.level), {middle - S(170), center - S(20), middle - S(90), center + S(20)},
+             title.font(), dim, DT_RIGHT);
+        Line(dc, middle - S(74), center, middle - S(34), center, edge, std::max(1, S(1.5)));
+        Arrow(*this, dc, middle - S(32), center, 1, edge);
+        lower = PaintStepper(dc, middle, center, -1, chosen > 0);
+        Text(dc, Level(target.level), {middle + S(34), center - S(22), middle + S(110), center + S(20)},
+             title.font(), gold, DT_CENTER);
+        raise = PaintStepper(dc, middle + S(110), center, 1, chosen + 1 < upgrade.targets.size());
+        y += S(selector_height);
+
+        // One mark per level: already refined, chosen, within reach, out of reach.
+        const int gap = S(6);
+        const int pip = (right - left - gap * static_cast<int>(pip_count - 1)) / static_cast<int>(pip_count);
+        for (unsigned level_index = 1; level_index <= pip_count; ++level_index) {
+            const int x = left + static_cast<int>(level_index - 1) * (pip + gap);
+            const RECT mark{x, y + S(6), x + pip, y + S(12)};
+            if (level_index <= upgrade.level) {
+                Fill(dc, mark, dim);
+            } else if (level_index <= target.level) {
+                Fill(dc, mark, gold);
+            } else if (level_index <= upgrade.targets.back().level) {
+                Frame(dc, mark, gold);
+            } else {
+                Fill(dc, mark, faint);
+            }
+        }
+        y += S(pips_height);
+
+        const int column = S(96);
+        const auto cell = [&](int from_right, int top, int height) {
+            return RECT{right - S(16) - column * (from_right + 1), top, right - S(16) - column * from_right, top + height};
+        };
+        Text(dc, L"MATERIAL", {left + S(16), y, right, y + S(columns_height)}, small.font(), dim, DT_LEFT);
+        Text(dc, L"USES", cell(2, y, S(columns_height)), small.font(), dim, DT_RIGHT);
+        Text(dc, L"HAVE", cell(1, y, S(columns_height)), small.font(), dim, DT_RIGHT);
+        Text(dc, L"LEFT", cell(0, y, S(columns_height)), small.font(), dim, DT_RIGHT);
+        y += S(columns_height);
+        bool shaded = true;
+        for (const auto& material : target.materials) {
+            if (shaded) {
+                Fill(dc, {left, y, right, y + S(row_height)}, raised);
+            }
+            shaded = !shaded;
+            Text(dc, material.name, {left + S(16), y, cell(2, y, 0).left, y + S(row_height)}, body.font(), text,
+                 DT_LEFT | DT_END_ELLIPSIS);
+            Text(dc, std::to_wstring(material.uses), cell(2, y, S(row_height)), strong.font(), gold, DT_RIGHT);
+            Text(dc, std::to_wstring(material.have), cell(1, y, S(row_height)), body.font(), text, DT_RIGHT);
+            Text(dc, std::to_wstring(material.have - material.uses), cell(0, y, S(row_height)), body.font(), dim,
+                 DT_RIGHT);
+            y += S(row_height);
+        }
+
+        const int footer = client.bottom - S(footer_height);
+        Text(dc, upgrade.limit, {left, footer - S(limit_height), right, footer}, small.font(), dim,
+             DT_LEFT | DT_END_ELLIPSIS);
+        Line(dc, left, footer, right, footer, faint, 1);
+        const int buttons = footer + S(footer_height) / 2;
+        cancel = Button(*this, dc, BackPrompt(prompts), L"Cancel", right, buttons, false);
+        confirm = Button(*this, dc, ConfirmPrompt(prompts), L"Refine to " + Level(target.level),
+                         cancel.left - S(12), buttons, true);
+        Text(dc, L"Refinement tokens and spare copies are never used.",
+             {left, buttons - S(14), confirm.left - S(8), buttons + S(14)}, small.font(), dim,
+             DT_LEFT | DT_END_ELLIPSIS);
+    }
+};
+
+// ---- Action buttons -----------------------------------------------------
 
 struct ActionPanel final : Panel {
-    ActionPanel(HWND owner_window, std::function<void()> clicked)
-        : Panel(owner_window), on_click(std::move(clicked)) {}
+    ActionPanel(HWND owner_window, ActionLabel shown, std::function<void()> clicked)
+        : Panel(owner_window), label(shown), on_click(std::move(clicked)) {}
 
+    ActionLabel label;
     std::function<void()> on_click;
     Prompts prompts = Prompts::keyboard;
+    double hold = 0;
 
     void Click(POINT) override {
         const auto clicked = on_click;
@@ -592,6 +816,10 @@ struct ActionPanel final : Panel {
         switch (prompts) {
         case Prompts::playstation:
         case Prompts::xbox: {
+            if (label.hold) {
+                Text(dc, L"Hold", {x, client.top, client.right, client.bottom}, small.font(), dim, DT_LEFT);
+                x += TextWidth(dc, L"Hold", small.font()) + S(7);
+            }
             const Prompt left{prompts == Prompts::playstation ? L"L3" : L"LS"};
             const Prompt right{prompts == Prompts::playstation ? L"R3" : L"RS"};
             x += Chip(*this, dc, left, x, center, gold) + S(4);
@@ -599,10 +827,14 @@ struct ActionPanel final : Panel {
             break;
         }
         default:
-            x += Chip(*this, dc, {L"F8"}, x, center, gold);
+            x += Chip(*this, dc, {label.key}, x, center, gold);
         }
-        Text(dc, L"Bulk Refine", {x + S(10), client.top, client.right - S(12), client.bottom},
+        Text(dc, label.text, {x + S(10), client.top, client.right - S(12), client.bottom},
              strong.font(), text, DT_LEFT);
+        if (hold > 0) {
+            const int width = static_cast<int>((client.right - client.left - 2) * std::min(hold, 1.0));
+            Fill(dc, {client.left + 1, client.bottom - S(4), client.left + 1 + width, client.bottom - 1}, gold);
+        }
     }
 };
 
@@ -675,6 +907,8 @@ HWND CreatePreview(HINSTANCE instance, HWND owner, std::vector<Merge> merges, Pr
 void ClosePreview(HWND preview, bool approve) {
     if (auto* panel = Get<PreviewPanel>(preview)) {
         panel->Finish(approve);
+    } else if (auto* upgrade = Get<UpgradePanel>(preview)) {
+        upgrade->Finish(approve);
     }
 }
 
@@ -684,15 +918,40 @@ void ScrollPreview(HWND preview, int direction) {
     }
 }
 
-HWND CreateActionButton(HINSTANCE instance, HWND owner, std::function<void()> on_click) {
-    auto panel = std::make_unique<ActionPanel>(owner, std::move(on_click));
-    const SIZE size{panel->S(230), panel->S(46)};
+HWND CreateUpgrade(HINSTANCE instance, HWND owner, Upgrade upgrade, Prompts prompts,
+                   std::function<void(std::size_t)> on_close) {
+    if (upgrade.targets.empty()) {
+        return nullptr;
+    }
+    auto panel = std::make_unique<UpgradePanel>(owner, std::move(upgrade), prompts, std::move(on_close));
+    const SIZE size{panel->S(upgrade_width), panel->Height()};
+    // A panel that never opened must not report an answer.
+    panel->closed = true;
+    const HWND window = Create(instance, std::move(panel), size);
+    if (window) {
+        Get<UpgradePanel>(window)->closed = false;
+        Center(window, owner, 0.42);
+    }
+    return window;
+}
+
+void StepUpgrade(HWND upgrade, int direction) {
+    if (auto* panel = Get<UpgradePanel>(upgrade)) {
+        panel->Step(direction);
+    }
+}
+
+HWND CreateActionButton(HINSTANCE instance, HWND owner, ActionLabel label, std::function<void()> on_click) {
+    auto panel = std::make_unique<ActionPanel>(owner, label, std::move(on_click));
+    const SIZE size{panel->S(label.hold ? 276 : 230), panel->S(46)};
     return Create(instance, std::move(panel), size);
 }
 
-void SetActionPrompts(HWND button, Prompts prompts) {
-    if (auto* panel = Get<ActionPanel>(button); panel && panel->prompts != prompts) {
+void SetActionButton(HWND button, Prompts prompts, double hold) {
+    if (auto* panel = Get<ActionPanel>(button);
+        panel && (panel->prompts != prompts || std::abs(panel->hold - hold) > 0.01)) {
         panel->prompts = prompts;
+        panel->hold = hold;
         InvalidateRect(button, nullptr, FALSE);
     }
 }
@@ -716,7 +975,10 @@ void SetProgress(HWND progress, std::wstring heading, std::wstring detail, doubl
 
 HWND CreateNotice(HINSTANCE instance, HWND owner, std::wstring message, UINT milliseconds) {
     auto panel = std::make_unique<NoticePanel>(owner, std::move(message));
-    const SIZE size{panel->S(440), panel->S(54)};
+    const HDC screen = GetDC(nullptr);
+    const int width = TextWidth(screen, panel->text_, panel->level.font()) + panel->S(48);
+    ReleaseDC(nullptr, screen);
+    const SIZE size{std::max(panel->S(440), width), panel->S(54)};
     const HWND window = Create(instance, std::move(panel), size);
     if (window) {
         Center(window, owner, 0.18);
@@ -727,12 +989,22 @@ HWND CreateNotice(HINSTANCE instance, HWND owner, std::wstring message, UINT mil
     return window;
 }
 
-void PlaceBottomLeft(HWND panel, HWND owner) {
+std::wstring NoticeText(HWND notice) {
+    const auto* panel = Get<NoticePanel>(notice);
+    return panel ? panel->text_ : std::wstring();
+}
+
+void PlaceBottomLeft(HWND panel, HWND owner, HWND beside) {
     const RECT area = OwnerScreenRect(owner);
     RECT own{};
     GetWindowRect(panel, &own);
     const auto margin = static_cast<int>(std::lround(24 * ScaleFor(owner)));
-    const int x = area.left + margin;
+    int x = area.left + margin;
+    if (beside) {
+        RECT other{};
+        GetWindowRect(beside, &other);
+        x = other.right + margin / 2;
+    }
     const int y = area.bottom - (own.bottom - own.top) - margin;
     if (!IsWindowVisible(panel) || own.left != x || own.top != y) {
         SetWindowPos(panel, HWND_TOP, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);

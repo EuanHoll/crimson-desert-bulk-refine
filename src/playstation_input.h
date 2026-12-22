@@ -12,6 +12,8 @@ struct ControllerButtons {
     bool back = false;
     bool up = false;
     bool down = false;
+    bool left = false;
+    bool right = false;
 };
 
 // None means the packet is unrelated or truncated.

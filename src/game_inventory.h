@@ -5,9 +5,13 @@
 #include <Windows.h>
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace bulk_refine {
+
+// The character's bag. Key items and shop gear have inventories of their own.
+constexpr std::uint16_t character_bucket = 1;
 
 struct InventorySlot {
     std::uint64_t instance_id;
@@ -19,6 +23,8 @@ struct InventorySlot {
     std::uint8_t lock_flag;
     bool customized = false;
     bool equipped = false;
+    // The game keeps this item out of recipes that use its inventory's contents.
+    bool reserved = false;
 
     bool operator==(const InventorySlot&) const = default;
 };
@@ -29,6 +35,18 @@ struct InventorySnapshot {
     std::vector<InventorySlot> slots;
 
     bool operator==(const InventorySnapshot&) const = default;
+};
+
+// Everything a materials refinement can touch: the inventories the game may take
+// materials from, in the requested order, and worn gear. A worn item has no
+// inventory (bucket 0xffff) and its slot is the equipment slot.
+struct Holdings {
+    std::uintptr_t character;
+    std::uintptr_t bag;
+    std::vector<InventorySlot> slots;
+    std::vector<InventorySlot> equipped;
+
+    bool operator==(const Holdings&) const = default;
 };
 
 enum class Inspection {
@@ -51,5 +69,6 @@ struct ImageCheck {
 // allows read-only code checks. Both inventory signatures must also match.
 ImageCheck CheckImage(HANDLE process);
 Inspection InspectInventory(HANDLE process, InventorySnapshot& snapshot);
+Inspection InspectHoldings(HANDLE process, std::span<const std::uint16_t> buckets, Holdings& holdings);
 
 } // namespace bulk_refine

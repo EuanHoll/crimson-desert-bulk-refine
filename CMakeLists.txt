@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CrimsonDesertBulkRefine LANGUAGES C CXX)
+project(CrimsonDesertBulkRefine VERSION 1.1.0 LANGUAGES C CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Crimson Desert Bulk Refine requires Windows x64.")
@@ -17,6 +17,9 @@ target_link_libraries(game_inventory PRIVATE psapi version)
 add_library(refinement_plan STATIC src/refinement_plan.cpp)
 target_compile_features(refinement_plan PUBLIC cxx_std_20)
 target_include_directories(refinement_plan PUBLIC src)
+
+add_library(material_plan STATIC src/material_plan.cpp src/recipe_table.cpp)
+target_link_libraries(material_plan PUBLIC game_inventory refinement_plan)
 
 include(FetchContent)
 FetchContent_Declare(minhook
@@ -37,14 +40,16 @@ target_compile_features(playstation_input PUBLIC cxx_std_20)
 target_include_directories(playstation_input PUBLIC src)
 target_link_libraries(playstation_input PRIVATE hidapi::hidapi)
 
-add_library(BulkRefine MODULE src/plugin.cpp src/smithy.cpp src/smithy_offer.cpp src/exchange_request.cpp src/overlay.cpp)
-target_link_libraries(BulkRefine PRIVATE game_inventory refinement_plan playstation_input minhook user32 gdi32 xinput)
+add_library(BulkRefine MODULE src/plugin.cpp src/smithy.cpp src/smithy_offer.cpp src/exchange_request.cpp src/overlay.cpp src/plugin.rc)
+set_source_files_properties(src/plugin.rc PROPERTIES COMPILE_DEFINITIONS
+    "BULK_REFINE_VERSION=\"${PROJECT_VERSION}\";BULK_REFINE_VERSION_NUMBERS=${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")
+target_link_libraries(BulkRefine PRIVATE game_inventory refinement_plan material_plan playstation_input minhook user32 gdi32 xinput)
 set_target_properties(BulkRefine PROPERTIES PREFIX "" SUFFIX ".asi")
 
 include(CTest)
 if(BUILD_TESTING)
     add_executable(inventory_probe tests/inventory_probe.cpp)
-    target_link_libraries(inventory_probe PRIVATE game_inventory)
+    target_link_libraries(inventory_probe PRIVATE material_plan)
     add_test(NAME rejects_unrelated_process COMMAND inventory_probe)
     add_test(NAME loads_asi COMMAND inventory_probe --module $<TARGET_FILE:BulkRefine>)
 
@@ -62,6 +67,10 @@ if(BUILD_TESTING)
     target_link_libraries(refinement_plan_test PRIVATE refinement_plan)
     add_test(NAME refinement_plan COMMAND refinement_plan_test)
 
+    add_executable(material_plan_test tests/material_plan_test.cpp)
+    target_link_libraries(material_plan_test PRIVATE material_plan)
+    add_test(NAME material_plan COMMAND material_plan_test)
+
     add_executable(smithy_offer_test tests/smithy_offer_test.cpp src/smithy_offer.cpp)
     target_link_libraries(smithy_offer_test PRIVATE game_inventory refinement_plan)
     add_test(NAME smithy_offer COMMAND smithy_offer_test)
@@ -71,13 +80,14 @@ if(BUILD_TESTING)
     add_test(NAME playstation_input COMMAND playstation_input_test)
 
     add_executable(smithy_flow_test tests/smithy_flow_test.cpp src/smithy_offer.cpp src/exchange_request.cpp src/overlay.cpp)
-    target_link_libraries(smithy_flow_test PRIVATE game_inventory refinement_plan playstation_input minhook user32 gdi32 xinput)
+    target_link_libraries(smithy_flow_test PRIVATE game_inventory refinement_plan material_plan playstation_input minhook user32 gdi32 xinput)
     add_test(NAME smithy_preview_and_cancel COMMAND smithy_flow_test)
 endif()
 
 if(MSVC)
     target_compile_options(game_inventory PRIVATE /W4 /permissive-)
     target_compile_options(refinement_plan PRIVATE /W4 /permissive-)
+    target_compile_options(material_plan PRIVATE /W4 /permissive-)
     target_compile_options(playstation_input PRIVATE /W4 /permissive-)
     target_compile_options(BulkRefine PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/utf-8>")
     if(BUILD_TESTING)
